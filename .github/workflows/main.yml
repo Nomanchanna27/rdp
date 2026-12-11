@@ -1,0 +1,88 @@
+name: Browser RDP (noVNC + Tailscale)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  browser-rdp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360  # 6 hours max (GitHub policy)
+
+    steps:
+      - name: Install Desktop + Browsers + noVNC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            xfce4 xfce4-goodies \
+            tigervnc-standalone-server tigervnc-common \
+            novnc websockify \
+            firefox chromium-browser \
+            net-tools curl wget dbus-x11 x11-xserver-utils
+            
+      - name: Setup VNC Server
+        run: |
+          mkdir -p ~/.vnc
+          
+          # VNC password set karna (GitHub Secret se)
+          # NOTE: VNC password maximum 8 characters ka ho sakta hai!
+          echo "${{ secrets.RDP_PASSWORD }}" | vncpasswd -f > ~/.vnc/passwd
+          chmod 600 ~/.vnc/passwd
+          
+          # XFCE desktop auto-start ke liye config
+          cat > ~/.vnc/xstartup << 'EOF'
+          #!/bin/bash
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+          export XDG_SESSION_TYPE=x11
+          exec startxfce4
+          EOF
+          chmod +x ~/.vnc/xstartup
+          
+          # VNC server start karna (port 5901)
+          vncserver :1 -geometry 1920x1080 -depth 24 -localhost no
+          
+      - name: Start noVNC (Browser Access)
+        run: |
+          # noVNC ko port 6080 par start karna (browser ke liye)
+          websockify --web=/usr/share/novnc/ --daemon 6080 localhost:5901
+          sleep 3
+          echo "noVNC started on port 6080"
+          
+      - name: Install and Connect Tailscale
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-browser-$GITHUB_RUN_ID
+          
+          # Tailscale IP ka intezar
+          for i in {1..10}; do
+            TS_IP=$(sudo tailscale ip -4 2>/dev/null)
+            if [ -n "$TS_IP" ]; then
+              echo "TAILSCALE_IP=$TS_IP" >> $GITHUB_ENV
+              break
+            fi
+            sleep 5
+          done
+          
+          if [ -z "$TAILSCALE_IP" ]; then
+            echo "Tailscale IP not assigned"
+            exit 1
+          fi
+
+      - name: Show Access Details
+        run: |
+          echo ""
+          echo "=================================================="
+          echo "=== BROWSER RDP ACCESS DETAILS ==="
+          echo "URL      : http://$TAILSCALE_IP:6080/vnc.html"
+          echo "Password : (Jo aap ne GitHub Secret mein set kiya hai)"
+          echo "Location : USA (GitHub Azure Default)"
+          echo "Browsers : Chrome + Firefox installed"
+          echo "NOTE     : 6 ghantay baad workflow khud band ho jayega"
+          echo "=================================================="
+          echo ""
+          
+          # Keep runner alive
+          while true; do
+            echo "[$(date)] Browser RDP Active..."
+            sleep 300
+          done
