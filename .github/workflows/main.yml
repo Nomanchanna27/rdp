@@ -1,88 +1,115 @@
-name: Browser RDP (noVNC + Tailscale)
+name: RDP
 
 on:
   workflow_dispatch:
 
 jobs:
-  browser-rdp:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360  # 6 hours max (GitHub policy)
+  secure-rdp:
+    # 'windows-2022' use karne se 'windows-latest' ki lambi queue se bacha ja sakta hai
+    runs-on: windows-2022
+    
+    # GitHub hosted runners ki maximum hard limit 6 hours (360 minutes) hai
+    timeout-minutes: 360
 
     steps:
-      - name: Install Desktop + Browsers + noVNC
+      - name: Configure Core RDP Settings
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            xfce4 xfce4-goodies \
-            tigervnc-standalone-server tigervnc-common \
-            novnc websockify \
-            firefox chromium-browser \
-            net-tools curl wget dbus-x11 x11-xserver-utils
-            
-      - name: Setup VNC Server
-        run: |
-          mkdir -p ~/.vnc
-          
-          # VNC password set karna (GitHub Secret se)
-          # NOTE: VNC password maximum 8 characters ka ho sakta hai!
-          echo "${{ secrets.RDP_PASSWORD }}" | vncpasswd -f > ~/.vnc/passwd
-          chmod 600 ~/.vnc/passwd
-          
-          # XFCE desktop auto-start ke liye config
-          cat > ~/.vnc/xstartup << 'EOF'
-          #!/bin/bash
-          unset SESSION_MANAGER
-          unset DBUS_SESSION_BUS_ADDRESS
-          export XDG_SESSION_TYPE=x11
-          exec startxfce4
-          EOF
-          chmod +x ~/.vnc/xstartup
-          
-          # VNC server start karna (port 5901)
-          vncserver :1 -geometry 1920x1080 -depth 24 -localhost no
-          
-      - name: Start noVNC (Browser Access)
-        run: |
-          # noVNC ko port 6080 par start karna (browser ke liye)
-          websockify --web=/usr/share/novnc/ --daemon 6080 localhost:5901
-          sleep 3
-          echo "noVNC started on port 6080"
-          
-      - name: Install and Connect Tailscale
-        run: |
-          curl -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-browser-$GITHUB_RUN_ID
-          
-          # Tailscale IP ka intezar
-          for i in {1..10}; do
-            TS_IP=$(sudo tailscale ip -4 2>/dev/null)
-            if [ -n "$TS_IP" ]; then
-              echo "TAILSCALE_IP=$TS_IP" >> $GITHUB_ENV
-              break
-            fi
-            sleep 5
-          done
-          
-          if [ -z "$TAILSCALE_IP" ]; then
-            echo "Tailscale IP not assigned"
-            exit 1
-          fi
+          # Enable Remote Desktop and disable Network Level Authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
 
-      - name: Show Access Details
-        run: |
-          echo ""
-          echo "=================================================="
-          echo "=== BROWSER RDP ACCESS DETAILS ==="
-          echo "URL      : http://$TAILSCALE_IP:6080/vnc.html"
-          echo "Password : (Jo aap ne GitHub Secret mein set kiya hai)"
-          echo "Location : USA (GitHub Azure Default)"
-          echo "Browsers : Chrome + Firefox installed"
-          echo "NOTE     : 6 ghantay baad workflow khud band ho jayega"
-          echo "=================================================="
-          echo ""
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
           
-          # Keep runner alive
-          while true; do
-            echo "[$(date)] Browser RDP Active..."
-            sleep 300
-          done
+          # Allow incoming connection on port 3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          # Restart the Remote Desktop service to ensure changes take effect
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secret Password
+        run: |
+          # GitHub Secret se password uthana
+          $password = "${{ secrets.RDP_PASSWORD }}"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Agar user pehle se exist karta hai to error se bachne ke liye usay remove karein
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+              Remove-LocalUser -Name "RDP"
+          }
+          
+          # Naya user create karna aur groups mein add karna
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          
+          # Environment variables mein save karna
+          echo "RDP_USER=RDP" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+          
+          if (-not (Get-LocalUser -Name "RDP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          # Tailscale ko auth key ke sath connect karna aur unique hostname dena
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-rdp-$env:GITHUB_RUN_ID
+          
+          # Tailscale se IP assign hone ka intezar karna
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+      
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          
+          # Port 3389 par connectivity test karna
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n========================================"
+          Write-Host "=== RDP ACCESS DETAILS ==="
+          Write-Host "Address (Tailscale IP) : $env:TAILSCALE_IP"
+          Write-Host "Username               : RDP"
+          Write-Host "Password               : (Jo aap ne GitHub Secret mein set kiya hai)"
+          Write-Host "NOTE                   : Yeh workflow 6 ghantay baad khud band ho jayega (GitHub Policy)."
+          Write-Host "========================================`n"
+          
+          # Runner ko active rakhne ke liye infinite loop (jab tak manually cancel na ho ya 6 hours na ho jayen)
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active... (Cancel karne ke liye upar 'Cancel workflow' dabayen)"
+              Start-Sleep -Seconds 300
+          }
